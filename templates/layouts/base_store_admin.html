@@ -496,31 +496,64 @@
         return getCookie('csrftoken') || '';
     }
 
-    // Prime audio on first touch/click for mobile browsers (removes autoplay block)
+    // Silently prime audio on first touch/click for mobile browsers (no audible chirp)
     window._audioPrimed = false;
+    window._isPrimingAudio = false;
     function primeMobileAudio() {
-        if (window._audioPrimed) return;
+        if (window._audioPrimed || window._isPrimingAudio) return;
         const sound = document.getElementById('adminLiveCoinSound');
-        if (sound) {
-            sound.play().then(() => {
-                sound.pause();
-                sound.currentTime = 0;
-                window._audioPrimed = true;
-            }).catch(() => {});
-        }
+        if (!sound) return;
+
+        window._isPrimingAudio = true;
+        sound.muted = true;
+        sound.play().then(() => {
+            sound.pause();
+            sound.currentTime = 0;
+            sound.muted = false;
+            window._audioPrimed = true;
+            window._isPrimingAudio = false;
+        }).catch(() => {
+            sound.muted = false;
+            window._isPrimingAudio = false;
+        });
     }
     document.addEventListener('touchstart', primeMobileAudio, { once: true });
     document.addEventListener('click', primeMobileAudio, { once: true });
+
+    // Shared deduplicated coin sound player (prevents double-play across poller + Service Worker)
+    const _playedInvoiceIds = new Set();
+    function playAdminCoinSound(invoiceKey) {
+        if (invoiceKey !== null && invoiceKey !== undefined) {
+            const keyStr = String(invoiceKey);
+            if (_playedInvoiceIds.has(keyStr)) return;
+            try {
+                const stored = JSON.parse(localStorage.getItem('azmed_played_invoices') || '[]');
+                if (stored.includes(keyStr)) {
+                    _playedInvoiceIds.add(keyStr);
+                    return;
+                }
+                stored.push(keyStr);
+                if (stored.length > 25) stored.shift();
+                localStorage.setItem('azmed_played_invoices', JSON.stringify(stored));
+            } catch (e) {}
+            _playedInvoiceIds.add(keyStr);
+        }
+
+        const sound = document.getElementById('adminLiveCoinSound');
+        if (sound) {
+            sound.muted = false;
+            sound.currentTime = 0;
+            sound.play().catch(e => console.log('Autoplay sound note:', e));
+        }
+    }
 
     // Listen for Service Worker push messages (plays sound when app is minimized or in background tab)
     if ('serviceWorker' in navigator) {
         navigator.serviceWorker.addEventListener('message', (event) => {
             if (event.data && event.data.type === 'PLAY_COIN_SOUND') {
-                const sound = document.getElementById('adminLiveCoinSound');
-                if (sound) {
-                    sound.currentTime = 0;
-                    sound.play().catch(e => console.log('SW message sound play:', e));
-                }
+                const payload = event.data.payload || {};
+                const invoiceKey = (payload.data && payload.data.invoice_id) ? payload.data.invoice_id : (payload.tag || null);
+                playAdminCoinSound(invoiceKey);
             }
         });
     }
@@ -685,11 +718,8 @@
                     if (data.latest_id) {
                         if (lastSeenInvoiceId !== null && data.events && data.events.length > 0) {
                             data.events.forEach(ev => {
-                                // Play arcade coin sound
-                                if (sound) {
-                                    sound.currentTime = 0;
-                                    sound.play().catch(e => console.log('Autoplay sound note:', e));
-                                }
+                                // Play arcade coin sound (deduplicated by invoice ID)
+                                playAdminCoinSound(ev.id);
                                 if ('vibrate' in navigator) {
                                     navigator.vibrate([100, 50, 100, 50, 200]);
                                 }
