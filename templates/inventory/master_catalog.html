@@ -141,7 +141,7 @@
                         <th class="py-3.5 px-4">Manufacturer</th>
                         <th class="py-3.5 px-4">Composition (Active Salt)</th>
                         <th class="py-3.5 px-4">Packaging</th>
-                        <th class="py-3.5 px-4 text-right">MRP (₹)</th>
+                        <!-- <th class="py-3.5 px-4 text-right">MRP (₹)</th> -->
                         <th class="py-3.5 px-4 text-center">{% if is_super_admin %}Catalog Actions{% else %}Store Action{% endif %}</th>
                     </tr>
                 </thead>
@@ -177,9 +177,9 @@
                         <td class="py-3.5 px-4 text-slate-600 font-medium">
                             {{ m.pack_size_label|default:"—" }}
                         </td>
-                        <td class="py-3.5 px-4 text-right font-extrabold text-slate-900 text-sm">
+                        <!--      <td class="py-3.5 px-4 text-right font-extrabold text-slate-900 text-sm">
                             ₹{{ m.price|floatformat:2 }}
-                        </td>
+                            </td>  -->
                         <td class="py-3.5 px-4 text-center">
                             {% if is_super_admin %}
                             <div class="inline-flex items-center justify-center space-x-1.5">

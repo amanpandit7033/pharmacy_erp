@@ -1,5 +1,6 @@
 import csv
 import io
+import re
 from decimal import Decimal, InvalidOperation
 
 from django.views.generic import ListView, DetailView, CreateView, UpdateView
@@ -8,8 +9,8 @@ from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse_lazy, reverse
 from django.contrib import messages
 from django.db import transaction
-from django.db.models import Q, Sum, Count, F, Value, DecimalField
-from django.db.models.functions import Coalesce, Greatest
+from django.db.models import Q, Sum, Count, F, Value, DecimalField, Case, When, IntegerField
+from django.db.models.functions import Coalesce, Greatest, Length
 from django.contrib.postgres.search import TrigramSimilarity, TrigramWordSimilarity
 from django.http import JsonResponse, HttpResponse, StreamingHttpResponse
 from django.utils import timezone
@@ -772,29 +773,40 @@ class MasterMedicineSearchApiView(RoleRequiredMixin, View):
         if not q or len(q) < 2:
             return JsonResponse({'results': []})
 
-        q_clean = q.strip('. -_')
-        exact_filter = Q(name__icontains=q) | Q(salt_composition__icontains=q)
-        if q_clean and q_clean != q:
-            exact_filter |= Q(name__icontains=q_clean) | Q(salt_composition__icontains=q_clean)
+        tokens = re.findall(r'[A-Za-z0-9.]+', q)
+        dosage_re = re.compile(r'^(\d+(?:\.\d+)?)(mg|mcg|gm|g|ml|iu|l)$', re.IGNORECASE)
 
-        medicines = MasterMedicine.objects.filter(
-            is_approved=True
-        ).filter(exact_filter)[:15]
+        token_filter = Q()
+        for tok in tokens:
+            m = dosage_re.match(tok)
+            if m and len(tokens) > 1:
+                num_part = m.group(1)
+                token_filter &= (
+                    Q(name__icontains=tok) | Q(name__icontains=num_part) |
+                    Q(salt_composition__icontains=tok) | Q(salt_composition__icontains=num_part)
+                )
+            else:
+                token_filter &= (Q(name__icontains=tok) | Q(salt_composition__icontains=tok))
 
-        if not medicines.exists():
-            try:
-                search_term = q_clean if q_clean else q
-                medicines = MasterMedicine.objects.filter(is_approved=True).annotate(
-                    sim_name_word=TrigramWordSimilarity(search_term, 'name'),
-                    sim_name_full=TrigramSimilarity('name', search_term),
-                    sim_salt=TrigramWordSimilarity(search_term, 'salt_composition'),
-                ).annotate(
-                    sim_score=Greatest(F('sim_name_word'), F('sim_name_full'), F('sim_salt'))
-                ).filter(
-                    sim_score__gte=0.25
-                ).order_by('-sim_score')[:15]
-            except Exception:
-                medicines = []
+        if not tokens:
+            token_filter = Q(name__icontains=q) | Q(salt_composition__icontains=q)
+
+        first_tok = tokens[0] if tokens else q
+        medicines = list(
+            MasterMedicine.objects.filter(is_approved=True)
+            .filter(token_filter)
+            .annotate(
+                relevance=Case(
+                    When(name__istartswith=q, then=Value(0)),
+                    When(name__istartswith=f"{first_tok} ", then=Value(1)),
+                    When(name__istartswith=first_tok, then=Value(2)),
+                    default=Value(3),
+                    output_field=IntegerField(),
+                ),
+                name_len=Length('name'),
+            )
+            .order_by('relevance', 'name_len', 'name')[:15]
+        )
 
         data = []
         for m in medicines:
