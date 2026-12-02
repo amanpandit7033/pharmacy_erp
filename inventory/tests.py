@@ -114,6 +114,150 @@ class MasterMedicineTests(TestCase):
         self.assertEqual(data['results'][0]['name'], "Augmentin 625 Duo Tablet")
         self.assertEqual(data['results'][0]['price'], "223.42")
 
+    def test_normalize_helper(self):
+        from inventory.models import normalize
+        for raw in ["clop g", "clop-g", "clop_g", "CLOP  G", "clopg", "  clop g  "]:
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize(raw), "clopg")
+        self.assertEqual(normalize(""), "")
+        self.assertEqual(normalize(None), "")
+
+    def test_search_name_auto_populated_on_save(self):
+        med = MasterMedicine.objects.create(name="Clop-G Cream")
+        self.assertEqual(med.search_name, "clopgcream")
+        med.name = "Clop-GM Neo Cream"
+        med.save(update_fields=['name'])
+        med.refresh_from_db()
+        self.assertEqual(med.search_name, "clopgmneocream")
+
+    def test_search_separator_equivalence_and_ranking(self):
+        MasterMedicine.objects.create(name="Elclop Gold 75mg/10mg/75mg Tablet")
+        MasterMedicine.objects.create(name="Clop-GM Neo Cream")
+        MasterMedicine.objects.create(name="New Clop-G Gel")
+        MasterMedicine.objects.create(name="Clop-G Cream")
+
+        self.client.login(username="apollo_admin", password="password123")
+        expected_order = [
+            "Clop-G Cream",
+            "Clop-GM Neo Cream",
+            "New Clop-G Gel",
+            "Elclop Gold 75mg/10mg/75mg Tablet",
+        ]
+
+        for query in ["clop g", "clop-g", "clop_g", "CLOP  G", "clopg", "  clop g  "]:
+            with self.subTest(query=query):
+                res = self.client.get(reverse('inventory:master_catalog_search'), {'q': query})
+                self.assertEqual(res.status_code, 200)
+                names = [item['name'] for item in res.json()['results']]
+                self.assertEqual(names, expected_order)
+                self.assertLess(
+                    names.index("Clop-G Cream"),
+                    names.index("Elclop Gold 75mg/10mg/75mg Tablet"),
+                )
+
+    def test_search_short_query_and_pagination(self):
+        MasterMedicine.objects.create(name="Clop-G Cream")
+        MasterMedicine.objects.create(name="Clop-GM Neo Cream")
+        MasterMedicine.objects.create(name="New Clop-G Gel")
+        MasterMedicine.objects.create(name="Elclop Gold 75mg/10mg/75mg Tablet")
+        MasterMedicine.objects.create(name="Fenaclo-PG Tablet")
+
+        self.client.login(username="apollo_admin", password="password123")
+        for short_q in ["", " ", "c", " c "]:
+            res = self.client.get(reverse('inventory:master_catalog_search'), {'q': short_q})
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()['results'], [])
+
+        p1 = self.client.get(reverse('inventory:master_catalog_search'), {'q': 'clop g', 'limit': 2, 'page': 1}).json()
+        p2 = self.client.get(reverse('inventory:master_catalog_search'), {'q': 'clop g', 'limit': 2, 'page': 2}).json()
+        p3 = self.client.get(reverse('inventory:master_catalog_search'), {'q': 'clop g', 'limit': 2, 'page': 3}).json()
+        self.assertEqual([r['name'] for r in p1['results']], ["Clop-G Cream", "Clop-GM Neo Cream"])
+        self.assertTrue(p1['has_next'])
+        self.assertEqual([r['name'] for r in p2['results']], ["New Clop-G Gel", "Elclop Gold 75mg/10mg/75mg Tablet"])
+        self.assertTrue(p2['has_next'])
+        self.assertEqual([r['name'] for r in p3['results']], ["Fenaclo-PG Tablet"])
+        self.assertFalse(p3['has_next'])
+
+        all_ids = [r['id'] for page in (p1, p2, p3) for r in page['results']]
+        self.assertEqual(len(all_ids), 5)
+        self.assertEqual(len(set(all_ids)), 5)
+
+    def test_search_suggestions_both_scopes_and_tenant_isolation(self):
+        unit = Unit.objects.create(store=self.store, name="Tube", short_name="tube")
+        store_b = Store.objects.create(
+            name="MedPlus Store", code="MP01", license_number="DL-02",
+            phone="222", email="b@example.com", address="Addr 2",
+            city="Delhi", state="Delhi", pincode="110002"
+        )
+        unit_b = Unit.objects.create(store=store_b, name="Tube", short_name="tube")
+
+        # Store A medicines
+        Medicine.objects.create(store=self.store, name="Clop-G Cream", unit=unit)
+        Medicine.objects.create(store=self.store, name="Clop-GM Neo Cream", unit=unit)
+        Medicine.objects.create(store=self.store, name="Elclop Gold 75mg/10mg/75mg Tablet", unit=unit)
+        # Store B medicine (must never leak to Store A)
+        Medicine.objects.create(store=store_b, name="Clop-G StoreB Secret", unit=unit_b)
+
+        # Master catalog (approved + unapproved)
+        MasterMedicine.objects.create(name="Clop-G Cream", is_approved=True)
+        MasterMedicine.objects.create(name="Clop-GM Neo Cream", is_approved=True)
+        MasterMedicine.objects.create(name="Elclop Gold 75mg/10mg/75mg Tablet", is_approved=True)
+        MasterMedicine.objects.create(name="Clop-G Unapproved Draft", is_approved=False)
+
+        self.client.login(username="apollo_admin", password="password123")
+        variants = ["clop g", "clop-g", "clop_g", "clopg", "CLOP G"]
+
+        for scope in ["master_catalog", "medicines"]:
+            expected = None
+            for q in variants:
+                res = self.client.get(reverse('core:suggestions'), {'scope': scope, 'q': q})
+                self.assertEqual(res.status_code, 200)
+                titles = [item['title'] for item in res.json()['suggestions']]
+                self.assertLessEqual(len(titles), 8)
+                self.assertEqual(titles[0], "Clop-G Cream")
+                self.assertNotIn("Clop-G Unapproved Draft", titles)
+                self.assertNotIn("Clop-G StoreB Secret", titles)
+                if expected is None:
+                    expected = titles
+                else:
+                    self.assertEqual(titles, expected)
+
+    def test_medicine_list_view_tenant_isolation(self):
+        unit_a = Unit.objects.create(store=self.store, name="Strip", short_name="str")
+        store_b = Store.objects.create(
+            name="MedPlus Store", code="MP02", license_number="DL-03",
+            phone="333", email="b2@example.com", address="Addr 3",
+            city="Delhi", state="Delhi", pincode="110003"
+        )
+        unit_b = Unit.objects.create(store=store_b, name="Strip", short_name="str")
+
+        Medicine.objects.create(store=self.store, name="Clop-G Cream", unit=unit_a)
+        Medicine.objects.create(store=store_b, name="Clop-G StoreB Secret", unit=unit_b)
+
+        self.client.login(username="apollo_admin", password="password123")
+        res = self.client.get(reverse('inventory:medicine_list'), {'q': 'clop g'})
+        self.assertEqual(res.status_code, 200)
+        self.assertContains(res, "Clop-G Cream")
+        self.assertNotContains(res, "Clop-G StoreB Secret")
+
+    def test_typo_recall_paracitamol_amoxycillin_azithromicin(self):
+        MasterMedicine.objects.create(name="Paracetamol 500mg Tablet", is_approved=True)
+        MasterMedicine.objects.create(name="Amoxycillin 500mg Capsule", is_approved=True)
+        MasterMedicine.objects.create(name="Azithromycin 500mg Tablet", is_approved=True)
+
+        self.client.login(username="apollo_admin", password="password123")
+        expectations = {
+            "paracitamol": "Paracetamol",
+            "amoxycillin": "Amoxycillin",
+            "azithromicin": "Azithro",
+        }
+        for typo_q, expected_sub in expectations.items():
+            with self.subTest(q=typo_q):
+                res = self.client.get(reverse('inventory:master_catalog_search'), {'q': typo_q})
+                self.assertEqual(res.status_code, 200)
+                names = [r['name'] for r in res.json()['results']]
+                self.assertTrue(any(expected_sub.lower() in n.lower() for n in names), f"Missing {expected_sub} in {names}")
+
     def test_master_catalog_list_view(self):
         self.client.login(username="apollo_admin", password="password123")
         response = self.client.get(reverse('inventory:master_catalog'))

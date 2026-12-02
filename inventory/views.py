@@ -8,14 +8,16 @@ from django.views import View
 from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse_lazy, reverse
 from django.contrib import messages
-from django.db import transaction
+from django.core.paginator import Paginator
+from django.db import transaction, connection
 from django.db.models import Q, Sum, Count, F, Value, DecimalField, Case, When, IntegerField
 from django.db.models.functions import Coalesce, Greatest, Length
 from django.contrib.postgres.search import TrigramSimilarity, TrigramWordSimilarity
 from django.http import JsonResponse, HttpResponse, StreamingHttpResponse
 from django.utils import timezone
 
-from inventory.models import Medicine, Batch, Category, Unit, Manufacturer, MasterMedicine, Supplier
+from inventory.models import Medicine, Batch, Category, Unit, Manufacturer, MasterMedicine, Supplier, normalize
+from inventory.services import search_by_name, search_master_medicines
 from inventory.forms import MedicineForm, BatchForm, CategoryForm, UnitForm, MasterMedicineForm, SupplierForm
 from accounts.models import User
 from core.mixins import RoleRequiredMixin, TenantAccessMixin
@@ -56,45 +58,16 @@ class MedicineListView(TenantAccessMixin, RoleRequiredMixin, ListView):
         self.suggested_medicine = ''
 
         if q:
-            q_clean = q.strip('. -_')
-            exact_filter = (
-                Q(name__icontains=q) |
-                Q(generic_name__icontains=q) |
-                Q(sku__icontains=q) |
-                Q(rack_location__icontains=q)
+            qs, self.is_fuzzy_search = search_by_name(
+                qs,
+                q,
+                salt_field='generic_name',
+                extra_icontains=['rack_location'],
+                extra_istartswith=['sku'],
             )
-            if q_clean and q_clean != q:
-                exact_filter |= (
-                    Q(name__icontains=q_clean) |
-                    Q(generic_name__icontains=q_clean) |
-                    Q(sku__icontains=q_clean) |
-                    Q(rack_location__icontains=q_clean)
-                )
-
-            exact_qs = qs.filter(exact_filter)
-            if exact_qs.exists():
-                qs = exact_qs
-            else:
-                try:
-                    search_term = q_clean if q_clean else q
-                    fuzzy_qs = qs.annotate(
-                        sim_name_word=TrigramWordSimilarity(search_term, 'name'),
-                        sim_name_full=TrigramSimilarity('name', search_term),
-                        sim_gen=TrigramWordSimilarity(search_term, 'generic_name'),
-                    ).annotate(
-                        sim_score=Greatest(F('sim_name_word'), F('sim_name_full'), F('sim_gen'))
-                    ).filter(
-                        sim_score__gte=0.20
-                    ).order_by('-sim_score')
-
-                    if fuzzy_qs.exists():
-                        self.is_fuzzy_search = True
-                        self.suggested_medicine = fuzzy_qs.first().name
-                        qs = fuzzy_qs
-                    else:
-                        qs = exact_qs
-                except Exception:
-                    qs = exact_qs
+            if self.is_fuzzy_search:
+                first_match = qs.first()
+                self.suggested_medicine = first_match.name if first_match else ''
         if cat:
             qs = qs.filter(category_id=cat)
         if unit_id:
@@ -659,43 +632,10 @@ class MasterCatalogListView(RoleRequiredMixin, ListView):
         self.suggested_medicine = ''
 
         if q:
-            q_clean = q.strip('. -_')
-            exact_filter = (
-                Q(name__icontains=q) |
-                Q(salt_composition__icontains=q) |
-                Q(manufacturer_name__icontains=q)
-            )
-            if q_clean and q_clean != q:
-                exact_filter |= (
-                    Q(name__icontains=q_clean) |
-                    Q(salt_composition__icontains=q_clean) |
-                    Q(manufacturer_name__icontains=q_clean)
-                )
-
-            exact_qs = qs.filter(exact_filter)
-            if exact_qs.exists():
-                qs = exact_qs
-            else:
-                try:
-                    search_term = q_clean if q_clean else q
-                    fuzzy_qs = qs.annotate(
-                        sim_name_word=TrigramWordSimilarity(search_term, 'name'),
-                        sim_name_full=TrigramSimilarity('name', search_term),
-                        sim_salt=TrigramWordSimilarity(search_term, 'salt_composition'),
-                    ).annotate(
-                        sim_score=Greatest(F('sim_name_word'), F('sim_name_full'), F('sim_salt'))
-                    ).filter(
-                        sim_score__gte=0.25
-                    ).order_by('-sim_score')
-
-                    if fuzzy_qs.exists():
-                        self.is_fuzzy_search = True
-                        self.suggested_medicine = fuzzy_qs.first().name
-                        qs = fuzzy_qs
-                    else:
-                        qs = exact_qs
-                except Exception:
-                    qs = exact_qs
+            qs, self.is_fuzzy_search = search_master_medicines(qs, q, include_manufacturer=True)
+            if self.is_fuzzy_search:
+                first_match = qs.first()
+                self.suggested_medicine = first_match.name if first_match else ''
         if cat:
             qs = qs.filter(category_name__iexact=cat)
         if mfg:
@@ -708,16 +648,26 @@ class MasterCatalogListView(RoleRequiredMixin, ListView):
             elif store_status == 'not_in_store':
                 qs = qs.exclude(name__in=store_med_names)
 
-        if self.is_fuzzy_search and sort == 'name_asc':
-            pass  # Retain similarity ranking for typo matches
-        elif sort == 'price_low':
-            qs = qs.order_by('price')
-        elif sort == 'price_high':
-            qs = qs.order_by('-price')
-        elif sort == 'name_desc':
-            qs = qs.order_by('-name')
+        if q:
+            if self.is_fuzzy_search and sort == 'name_asc':
+                pass  # Retain similarity ranking for typo matches
+            elif sort == 'price_low':
+                qs = qs.order_by('price', 'relevance', 'name', 'id')
+            elif sort == 'price_high':
+                qs = qs.order_by('-price', 'relevance', 'name', 'id')
+            elif sort == 'name_desc':
+                qs = qs.order_by('-name', 'relevance', 'id')
+            else:
+                qs = qs.order_by('relevance', 'name', 'id')
         else:
-            qs = qs.order_by('name')
+            if sort == 'price_low':
+                qs = qs.order_by('price', 'name', 'id')
+            elif sort == 'price_high':
+                qs = qs.order_by('-price', 'name', 'id')
+            elif sort == 'name_desc':
+                qs = qs.order_by('-name', 'id')
+            else:
+                qs = qs.order_by('name', 'id')
 
         return qs
 
@@ -770,46 +720,30 @@ class MasterMedicineSearchApiView(RoleRequiredMixin, View):
 
     def get(self, request, *args, **kwargs):
         q = request.GET.get('q', '').strip()
-        if not q or len(q) < 2:
-            return JsonResponse({'results': []})
+        norm_q = normalize(q)
+        if not q or len(norm_q) < 2:
+            return JsonResponse({'results': [], 'page': 1, 'has_next': False, 'total': 0})
 
-        tokens = re.findall(r'[A-Za-z0-9.]+', q)
-        dosage_re = re.compile(r'^(\d+(?:\.\d+)?)(mg|mcg|gm|g|ml|iu|l)$', re.IGNORECASE)
+        try:
+            limit = max(1, min(50, int(request.GET.get('limit', 20))))
+        except (TypeError, ValueError):
+            limit = 20
 
-        token_filter = Q()
-        for tok in tokens:
-            m = dosage_re.match(tok)
-            if m and len(tokens) > 1:
-                num_part = m.group(1)
-                token_filter &= (
-                    Q(name__icontains=tok) | Q(name__icontains=num_part) |
-                    Q(salt_composition__icontains=tok) | Q(salt_composition__icontains=num_part)
-                )
-            else:
-                token_filter &= (Q(name__icontains=tok) | Q(salt_composition__icontains=tok))
+        try:
+            page = max(1, int(request.GET.get('page', 1)))
+        except (TypeError, ValueError):
+            page = 1
 
-        if not tokens:
-            token_filter = Q(name__icontains=q) | Q(salt_composition__icontains=q)
+        offset = (page - 1) * limit
+        qs, _ = search_master_medicines(MasterMedicine.objects.filter(is_approved=True), q)
+        rows = list(qs[offset:offset + limit + 1])
 
-        first_tok = tokens[0] if tokens else q
-        medicines = list(
-            MasterMedicine.objects.filter(is_approved=True)
-            .filter(token_filter)
-            .annotate(
-                relevance=Case(
-                    When(name__istartswith=q, then=Value(0)),
-                    When(name__istartswith=f"{first_tok} ", then=Value(1)),
-                    When(name__istartswith=first_tok, then=Value(2)),
-                    default=Value(3),
-                    output_field=IntegerField(),
-                ),
-                name_len=Length('name'),
-            )
-            .order_by('relevance', 'name_len', 'name')[:15]
-        )
+        has_next = len(rows) > limit
+        results = rows[:limit]
+        total = offset + len(results) + (1 if has_next else 0)
 
         data = []
-        for m in medicines:
+        for m in results:
             data.append({
                 'id': m.id,
                 'name': m.name,
@@ -820,7 +754,12 @@ class MasterMedicineSearchApiView(RoleRequiredMixin, View):
                 'salt_composition': m.salt_composition,
                 'description': m.medicine_desc,
             })
-        return JsonResponse({'results': data})
+        return JsonResponse({
+            'results': data,
+            'page': page,
+            'has_next': has_next,
+            'total': total,
+        })
 
 
 class ImportMasterMedicineView(RoleRequiredMixin, View):

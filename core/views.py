@@ -36,18 +36,22 @@ class SearchSuggestionsView(View):
 
         if scope == 'medicines':
             if store:
-                qs = Medicine.objects.filter(store=store).annotate(
+                from inventory.services import search_by_name
+                base_qs = Medicine.objects.filter(store=store)
+                matched_qs, _ = search_by_name(
+                    base_qs,
+                    q,
+                    salt_field='generic_name',
+                    extra_icontains=['rack_location'],
+                    extra_istartswith=['sku'],
+                )
+                qs = matched_qs.annotate(
                     annotated_stock=Coalesce(
                         Sum('batches__quantity', filter=Q(batches__is_active=True)),
                         Value(Decimal('0.00')),
                         output_field=DecimalField(max_digits=12, decimal_places=2)
                     )
-                ).filter(
-                    Q(name__icontains=q) |
-                    Q(generic_name__icontains=q) |
-                    Q(sku__icontains=q) |
-                    Q(rack_location__icontains=q)
-                ).order_by('-annotated_stock', 'name')[:8]
+                )[:8]
 
                 for m in qs:
                     sub_parts = []
@@ -67,11 +71,10 @@ class SearchSuggestionsView(View):
                     })
 
         elif scope == 'master_catalog':
-            qs = MasterMedicine.objects.filter(
-                Q(name__icontains=q) |
-                Q(salt_composition__icontains=q) |
-                Q(manufacturer_name__icontains=q)
-            )[:8]
+            from inventory.services import search_master_medicines
+            base_qs = MasterMedicine.objects.filter(is_approved=True)
+            matched_qs, _ = search_master_medicines(base_qs, q, include_manufacturer=True)
+            qs = matched_qs[:8]
 
             for m in qs:
                 sub_parts = []

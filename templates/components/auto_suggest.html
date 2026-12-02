@@ -176,60 +176,88 @@
         function renderSuggestions(items, query) {
             currentSuggestions = items;
             activeIndex = -1;
+            dropdown.innerHTML = '';
 
             if (!items || items.length === 0) {
-                dropdown.innerHTML = `
-                    <div class="px-4 py-3.5 text-center text-xs text-slate-400 font-medium">
-                        No matches found for "<span class="text-slate-700 font-semibold">${escapeHtml(query)}</span>"
-                    </div>
-                `;
+                const emptyBox = document.createElement('div');
+                emptyBox.className = 'px-4 py-3.5 text-center text-xs text-slate-400 font-medium';
+                emptyBox.appendChild(document.createTextNode('No matches found for "'));
+                const qSpan = document.createElement('span');
+                qSpan.className = 'text-slate-700 font-semibold';
+                qSpan.textContent = query;
+                emptyBox.appendChild(qSpan);
+                emptyBox.appendChild(document.createTextNode('"'));
+                dropdown.appendChild(emptyBox);
                 showDropdown();
                 return;
             }
 
-            let html = `
-                <div class="px-3.5 py-1.5 bg-slate-50/80 border-b border-slate-100 flex items-center justify-between text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                    <span>Suggestions (${items.length})</span>
-                    <span class="text-[9px] font-medium text-slate-400 lowercase">↑↓ to navigate • enter to select</span>
-                </div>
-                <div class="divide-y divide-slate-100/70">
-            `;
+            const header = document.createElement('div');
+            header.className = 'px-3.5 py-1.5 bg-slate-50/80 border-b border-slate-100 flex items-center justify-between text-[10px] font-bold text-slate-400 uppercase tracking-wider';
+            const countSpan = document.createElement('span');
+            countSpan.textContent = `Suggestions (${items.length})`;
+            const hintSpan = document.createElement('span');
+            hintSpan.className = 'text-[9px] font-medium text-slate-400 lowercase';
+            hintSpan.textContent = '↑↓ to navigate • enter to select';
+            header.appendChild(countSpan);
+            header.appendChild(hintSpan);
+            dropdown.appendChild(header);
+
+            const listWrap = document.createElement('div');
+            listWrap.className = 'divide-y divide-slate-100/70';
 
             items.forEach((item, idx) => {
-                const highlightedTitle = highlightMatch(item.title, query);
-                const icon = getCategoryIcon(item.category);
-                html += `
-                    <div class="erp-suggest-item" data-index="${idx}" data-val="${escapeHtml(item.value)}">
-                        <div class="flex items-center space-x-2.5 min-w-0 pr-3">
-                            <div class="w-6 h-6 rounded-lg bg-slate-100 flex items-center justify-center flex-shrink-0">
-                                ${icon}
-                            </div>
-                            <div class="min-w-0">
-                                <div class="text-xs font-semibold text-slate-800 truncate">${highlightedTitle}</div>
-                                ${item.subtitle ? `<div class="text-[11px] text-slate-400 truncate">${escapeHtml(item.subtitle)}</div>` : ''}
-                            </div>
-                        </div>
-                        ${item.badge ? `<div class="flex-shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200/60">${escapeHtml(item.badge)}</div>` : ''}
-                    </div>
-                `;
-            });
+                const row = document.createElement('div');
+                row.className = 'erp-suggest-item';
+                row.dataset.index = String(idx);
+                row.dataset.val = item.value || '';
 
-            html += `</div>`;
-            dropdown.innerHTML = html;
-            showDropdown();
+                const left = document.createElement('div');
+                left.className = 'flex items-center space-x-2.5 min-w-0 pr-3';
 
-            // Bind click handlers to items
-            const itemEls = dropdown.querySelectorAll('.erp-suggest-item');
-            itemEls.forEach(el => {
-                el.addEventListener('mousedown', (e) => {
+                const iconWrap = document.createElement('div');
+                iconWrap.className = 'w-6 h-6 rounded-lg bg-slate-100 flex items-center justify-center flex-shrink-0';
+                iconWrap.innerHTML = getCategoryIcon(item.category);
+
+                const textWrap = document.createElement('div');
+                textWrap.className = 'min-w-0';
+
+                const titleEl = document.createElement('div');
+                titleEl.className = 'text-xs font-semibold text-slate-800 truncate';
+                titleEl.textContent = item.title || '';
+                textWrap.appendChild(titleEl);
+
+                if (item.subtitle) {
+                    const subEl = document.createElement('div');
+                    subEl.className = 'text-[11px] text-slate-400 truncate';
+                    subEl.textContent = item.subtitle;
+                    textWrap.appendChild(subEl);
+                }
+
+                left.appendChild(iconWrap);
+                left.appendChild(textWrap);
+                row.appendChild(left);
+
+                if (item.badge) {
+                    const badgeEl = document.createElement('div');
+                    badgeEl.className = 'flex-shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200/60';
+                    badgeEl.textContent = item.badge;
+                    row.appendChild(badgeEl);
+                }
+
+                row.addEventListener('mousedown', (e) => {
                     e.preventDefault(); // prevent blur before selection
-                    selectItem(el.dataset.val);
+                    selectItem(row.dataset.val);
                 });
-                el.addEventListener('mouseenter', () => {
-                    const idx = parseInt(el.dataset.index, 10);
+                row.addEventListener('mouseenter', () => {
                     setActiveIndex(idx);
                 });
+
+                listWrap.appendChild(row);
             });
+
+            dropdown.appendChild(listWrap);
+            showDropdown();
         }
 
         function setActiveIndex(idx) {
@@ -256,21 +284,30 @@
             if (abortController) {
                 abortController.abort();
             }
-            abortController = new AbortController();
+            const controller = new AbortController();
+            abortController = controller;
 
             spinner.style.display = 'block';
+            dropdown.innerHTML = '';
+            const loadingBox = document.createElement('div');
+            loadingBox.className = 'px-4 py-3.5 text-center text-xs text-slate-400 font-medium';
+            loadingBox.textContent = 'Searching...';
+            dropdown.appendChild(loadingBox);
+            showDropdown();
 
             const url = `/core/suggestions/?scope=${encodeURIComponent(scope)}&q=${encodeURIComponent(query)}`;
 
-            fetch(url, { signal: abortController.signal })
+            fetch(url, { signal: controller.signal })
                 .then(res => res.json())
                 .then(data => {
+                    if (controller.signal.aborted) return;
                     spinner.style.display = 'none';
                     renderSuggestions(data.suggestions || [], query);
                 })
                 .catch(err => {
                     if (err.name !== 'AbortError') {
                         spinner.style.display = 'none';
+                        hideDropdown();
                     }
                 });
         }

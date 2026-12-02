@@ -1,7 +1,17 @@
+import re
 from decimal import Decimal
+from django.contrib.postgres.indexes import GinIndex, OpClass
 from django.db import models
+from django.db.models.functions import Upper
 from django.utils import timezone
 from core.models import TenantModel
+
+
+def normalize(text):
+    """Normalize medicine names/queries: lowercase and strip spaces, hyphens, and underscores."""
+    if not text:
+        return ''
+    return re.sub(r'[\s\-_]+', '', str(text).strip().lower())
 
 
 class Category(TenantModel):
@@ -75,6 +85,7 @@ class Supplier(TenantModel):
 
 class Medicine(TenantModel):
     name = models.CharField(max_length=255, db_index=True)
+    search_name = models.CharField(max_length=255, blank=True, default='', editable=False)
     generic_name = models.CharField(max_length=255, blank=True, db_index=True)
     category = models.ForeignKey(Category, on_delete=models.SET_NULL, null=True, blank=True, related_name='medicines')
     manufacturer = models.ForeignKey(Manufacturer, on_delete=models.SET_NULL, null=True, blank=True, related_name='medicines')
@@ -95,6 +106,24 @@ class Medicine(TenantModel):
 
     class Meta:
         ordering = ['name']
+        indexes = [
+            GinIndex(
+                name='store_med_search_name_gin',
+                fields=['search_name'],
+                opclasses=['gin_trgm_ops'],
+            ),
+            GinIndex(
+                OpClass(Upper('generic_name'), name='gin_trgm_ops'),
+                name='store_med_gen_upper_gin',
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        self.search_name = normalize(self.name)
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and 'name' in update_fields and 'search_name' not in update_fields:
+            kwargs['update_fields'] = [*update_fields, 'search_name']
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.name
@@ -276,6 +305,7 @@ class Batch(TenantModel):
 
 class MasterMedicine(models.Model):
     name = models.CharField(max_length=255, db_index=True)
+    search_name = models.CharField(max_length=255, blank=True, default='', db_index=True, editable=False)
     price = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'), help_text="Baseline MRP")
     is_discontinued = models.BooleanField(default=False)
     manufacturer_name = models.CharField(max_length=255, blank=True, db_index=True)
@@ -311,6 +341,28 @@ class MasterMedicine(models.Model):
         ordering = ['name']
         verbose_name = "Master Medicine"
         verbose_name_plural = "Master Medicines"
+        indexes = [
+            GinIndex(
+                name='master_med_search_name_gin',
+                fields=['search_name'],
+                opclasses=['gin_trgm_ops'],
+            ),
+            GinIndex(
+                OpClass(Upper('salt_composition'), name='gin_trgm_ops'),
+                name='master_med_salt_upper_gin',
+            ),
+            GinIndex(
+                OpClass(Upper('manufacturer_name'), name='gin_trgm_ops'),
+                name='master_med_mfg_upper_gin',
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        self.search_name = normalize(self.name)
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and 'name' in update_fields and 'search_name' not in update_fields:
+            kwargs['update_fields'] = [*update_fields, 'search_name']
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.name} ({self.pack_size_label})"
